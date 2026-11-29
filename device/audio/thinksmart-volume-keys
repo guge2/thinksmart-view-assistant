@@ -11,7 +11,9 @@ import subprocess
 import time
 
 EVENT = struct.Struct("llHHi")
-STEP = {115: "5%+", 114: "5%-"}
+KEY_VOLUMEUP = 115
+STEP = {KEY_VOLUMEUP: "5%+", 114: "5%-"}
+SINK = "@DEFAULT_AUDIO_SINK@"
 EVIOCGSW = 0x8008451B
 MIC_SWITCH = 4
 STATE = "/run/thinksmart-keys/mic-state"
@@ -84,8 +86,11 @@ def main():
                 _, _, etype, code, value = EVENT.unpack_from(data, i)
                 if etype == 1 and code in STEP and value in (1, 2):
                     try:
-                        subprocess.run(["/usr/bin/wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", STEP[code]],
+                        subprocess.run(["/usr/bin/wpctl", "set-volume", "-l", "1.0", SINK, STEP[code]],
                                        timeout=3, check=True, stdout=subprocess.DEVNULL)
+                        if code == KEY_VOLUMEUP and value == 1:
+                            subprocess.run(["/usr/bin/wpctl", "set-mute", SINK, "0"],
+                                           timeout=3, check=True, stdout=subprocess.DEVNULL)
                         try:
                             sock.sendto(b'{"e":"hw_volume"}', UI_EVENT)
                         except OSError:

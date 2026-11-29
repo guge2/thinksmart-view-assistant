@@ -333,6 +333,7 @@ def fetch_weather(location):
         "name": location["name"],
         "lat": location["lat"],
         "lon": location["lon"],
+        "timezone": payload.get("timezone"),
         "temp": float(current["temperature_2m"]),
         "feels": float(current.get("apparent_temperature", current["temperature_2m"])),
         "humidity": int(current.get("relative_humidity_2m") or 0),
@@ -342,6 +343,31 @@ def fetch_weather(location):
         "days": days[:3],
         "fetched": time.time(),
     }
+
+
+def load_weather_cache(location):
+    try:
+        with open(WEATHER_FILE, encoding="utf-8") as source:
+            cached = json.load(source)
+        if (
+            not isinstance(cached.get("fetched"), (int, float))
+            or abs(cached["lat"] - location["lat"]) > 0.01
+            or abs(cached["lon"] - location["lon"]) > 0.01
+            or not isinstance(cached["temp"], (int, float))
+            or not isinstance(cached.get("days", []), list)
+            or any(
+                not isinstance(day, dict)
+                or not isinstance(day.get("date"), str)
+                or not isinstance(day.get("code"), int)
+                or not isinstance(day.get("max"), (int, float))
+                or not isinstance(day.get("min"), (int, float))
+                for day in cached.get("days", [])
+            )
+        ):
+            return None
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return None
+    return cached
 
 
 def search_places(name):
@@ -378,7 +404,7 @@ class SystemStatus:
         self.volume = None
         self.muted = False
         self.backlight = Backlight()
-        self.weather = self.load_weather_cache()
+        self.weather = load_weather_cache(settings["location"])
         self.weather_failed = False
         self.places = []
         self.places_state = "idle"
@@ -397,34 +423,6 @@ class SystemStatus:
         self.ssid = ""
         threading.Thread(target=self.run_controls, name="controls", daemon=True).start()
         threading.Thread(target=self.run, name="status", daemon=True).start()
-
-    def load_weather_cache(self):
-        try:
-            with open(WEATHER_FILE, encoding="utf-8") as source:
-                cached = json.load(source)
-        except (OSError, ValueError):
-            return None
-        location = self.settings["location"]
-        try:
-            if (
-                not isinstance(cached.get("fetched"), (int, float))
-                or abs(cached["lat"] - location["lat"]) > 0.01
-                or abs(cached["lon"] - location["lon"]) > 0.01
-                or not isinstance(cached["temp"], (int, float))
-                or not isinstance(cached.get("days", []), list)
-                or any(
-                    not isinstance(day, dict)
-                    or not isinstance(day.get("date"), str)
-                    or not isinstance(day.get("code"), int)
-                    or not isinstance(day.get("max"), (int, float))
-                    or not isinstance(day.get("min"), (int, float))
-                    for day in cached.get("days", [])
-                )
-            ):
-                return None
-        except (AttributeError, KeyError, TypeError):
-            return None
-        return cached
 
     def changed(self):
         self.version += 1

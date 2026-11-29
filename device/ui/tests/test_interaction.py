@@ -65,7 +65,7 @@ class TouchControls(unittest.TestCase):
 
 class StatusTests(unittest.TestCase):
     def setUp(self):
-        with patch("threading.Thread.start"), patch.object(SystemStatus, "load_weather_cache", return_value=None):
+        with patch("threading.Thread.start"), patch("system.load_weather_cache", return_value=None):
             self.status = SystemStatus({"location": {"name": "上海"}})
 
     def test_controls_coalesce_and_do_not_queue_network_jobs(self):
