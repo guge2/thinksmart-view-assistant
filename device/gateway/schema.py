@@ -12,9 +12,9 @@ VOICE_FIELDS = {
     "asr_model": ("THINKSMART_ASR_MODEL", "qwen-audio-3.1-asr-flash-message"),
     "tts_model": ("THINKSMART_TTS_MODEL", "qwen-audio-3.1-tts-flash"),
     "tts_voice": ("THINKSMART_TTS_VOICE", "longxiaocheng_v3.1"),
-    "chat_model": ("THINKSMART_CHAT_MODEL", "qwen3.8-flash"),
-    "chat_provider": ("THINKSMART_CHAT_PROVIDER", "bailian"),
-    "expert_model": ("THINKSMART_EXPERT_MODEL", ""),
+    "chat_model": ("THINKSMART_CHAT_MODEL", "gpt-6.3-astra"),
+    "chat_provider": ("THINKSMART_CHAT_PROVIDER", "openai"),
+    "expert_model": ("THINKSMART_EXPERT_MODEL", "gpt-6.3-astra"),
 }
 MODEL_FIELDS = frozenset(('chat_model', 'chat_provider', 'expert_model', 'tts_model', 'tts_voice'))
 PROVIDER_NAMES = {'bailian': '阿里云百炼', 'openrouter': 'OpenRouter', 'openai': 'OpenAI'}
@@ -32,7 +32,8 @@ CHAT_MODELS = {
                    ('qwen/qwen3.8-flash', 'Qwen3.8 Flash'),
                    ('minimax/minimax-m2.7', 'MiniMax M2.7'),
                    ('moonshotai/kimi-k2.6', 'Kimi K2.6')],
-    'openai': [('gpt-6.2-sol', 'GPT-6.2 Sol'), ('gpt-6.2-astra', 'GPT-6.2 Astra'),
+    'openai': [('gpt-6.3-astra', 'GPT-6.3 Astra · High'),
+               ('gpt-6.2-sol', 'GPT-6.2 Sol'), ('gpt-6.2-astra', 'GPT-6.2 Astra'),
                ('gpt-6.1-terra', 'GPT-6.1 Terra'), ('gpt-6.1-sol', 'GPT-6.1 Sol'), ('gpt-6-astra', 'GPT-6 Astra'),
                ('gpt-6-sol', 'GPT-6 Sol'), ('gpt-6-luna', 'GPT-6 Luna')],
     'bailian': [('qwen3.8-flash', 'Qwen3.8 Flash'), ('qwen3.7-plus', 'Qwen3.7 Plus')],
@@ -89,24 +90,24 @@ def tts_pair(model, voice):
 
 
 def model_values(values, current):
+    catalog = current.get('_catalog') or model_catalog(current)
     if {'chat_model', 'chat_provider'} & values.keys():
         model = values.get('chat_model', current['chat_model'])
-        choices = [m for m in model_catalog(current)['chat'] if m['id'] == model]
+        choices = [m for m in catalog['chat'] if m['id'] == model]
         provider = values.get('chat_provider') or (choices[0]['provider'] if len(choices) == 1 else current['chat_provider'])
         if not any(m['provider'] == provider for m in choices):
             raise ValueError('请选择已配置服务支持的日常对话模型')
         values['chat_provider'] = provider
-    for slot in ('chat', 'expert'):
-        key = slot + '_model'
-        if key not in values:
-            continue
-        if slot == 'expert' and not current.get('expert_configured'):
+    if 'expert_model' in values:
+        if not current.get('expert_configured'):
             raise ValueError('设备尚未配置复杂任务模型凭据')
-        if values[key] not in {m['id'] for m in model_catalog(current)[slot]}:
+        if not any(m['id'] == values['expert_model'] for m in catalog['expert']):
             raise ValueError('请选择当前服务支持的对话模型')
     if {'tts_model', 'tts_voice'} & values.keys():
         tts_pair(values.get('tts_model', current['tts_model']), values.get('tts_voice', current['tts_voice']))
     return values
+
+
 SERVICES = {"voice": "thinksmart-voice.service", "ui": "thinksmart-ui.service",
             "keys": "thinksmart-volume-keys.service"}
 

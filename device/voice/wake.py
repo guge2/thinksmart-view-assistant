@@ -12,9 +12,9 @@ from contextlib import contextmanager
 
 import sherpa_onnx
 
-import offline
 from audio import frame_level, open_recorder, pcm_to_floats, stop_process
 from config import FRAME_BYTES, KEYWORDS_FILE, KWS_MODEL, RAW_CAPTURE_SOURCE, SAMPLE_RATE
+from offline import KeywordStream, keyword_spotter
 
 # Allow the speaker echo and capture buffers to drain after the device says its own name.
 RAW_CAPTURE_TAIL = 0.3
@@ -22,29 +22,12 @@ RAW_GAIN = 4.0
 AEC_GAIN = 2.0
 
 
-def create_keyword_spotter(settings, keywords_file=KEYWORDS_FILE):
-    return sherpa_onnx.KeywordSpotter(
-        **offline.model_paths(KWS_MODEL),
-        keywords_file=keywords_file,
-        num_threads=settings.kws_threads,
-        sample_rate=SAMPLE_RATE,
-        feature_dim=80,
-        max_active_paths=4,
-        keywords_score=settings.kws_score,
-        keywords_threshold=settings.kws_threshold,
-        provider="cpu",
-    )
-
-
 def music_keywords(phrase, settings):
-    """Keywords for listening over music: the whole name, and its first two characters as a hint.
-    None when the phrase is not two to eight Chinese characters."""
+    """Boost the whole name over music. Only a repeated name can also be heard in two parts."""
     if not re.fullmatch(r"[一-鿿]{2,8}", phrase):
         return None
-    # Only a complete word may wake the assistant. A two-character prefix
-    # just ducks the music unless two separate hits spell the repeated name.
     words = [phrase]
-    if len(phrase) >= 4:
+    if phrase[:2] * 2 == phrase:
         words.append(phrase[:2])
     tokens = sherpa_onnx.text2token(words, tokens=f"{KWS_MODEL}/tokens.txt", tokens_type="ppinyin")
     score, threshold = settings.kws_score, settings.kws_threshold
@@ -64,6 +47,28 @@ class WakeWord:
         self.music_keywords = music_keywords
         self.raw_muted_until = 0.0
 
+    @classmethod
+    def from_settings(cls, phrase, settings):
+        # Keep competing pronunciations alive when the singer masks a syllable.
+        spotter = keyword_spotter(KWS_MODEL, KEYWORDS_FILE, settings.kws_threads,
+                                  settings.kws_score, settings.kws_threshold, paths=6)
+        return cls(phrase, spotter, music_keywords(phrase, settings))
+
+    def stream(self, playing, *, raw=False):
+        full, prefix = self.music_keywords if playing and self.music_keywords else (None, None)
+        stream = KeywordStream(self.spotter, full)
+        if not raw or not full:
+            return stream
+        # The encoder runs every eight 40 ms frames. Stagger the raw streams
+        # against AEC with leading silence to spread out CPU work without delaying input.
+        samples = FRAME_BYTES // 2
+        stream.feed([0.0] * ((3 if prefix else 4) * samples))
+        if not prefix:
+            return stream
+        half = KeywordStream(self.spotter, prefix)
+        half.feed([0.0] * (5 * samples))
+        return RepeatedWake(self.phrase, stream, half)
+
     def raw_allowed(self):
         return time.monotonic() >= self.raw_muted_until
 
@@ -79,49 +84,26 @@ class WakeWord:
                 self.raw_muted_until = time.monotonic() + RAW_CAPTURE_TAIL
 
 
-class WakeStream:
-    def __init__(self, spotter, keywords=None):
-        self.spotter = spotter
-        self.stream = spotter.create_stream(keywords)
+class RepeatedWake:
+    """A single 小度 is only evidence for the next one. It never changes playback."""
 
-    def feed(self, samples):
-        # Feed silence too: dropping quiet blocks reduced detections on the
-        # device's own known wake-word recording.
-        self.stream.accept_waveform(SAMPLE_RATE, samples)
-        while self.spotter.is_ready(self.stream):
-            self.spotter.decode_stream(self.stream)
-            result = self.spotter.get_result(self.stream)
-            if result:
-                self.spotter.reset_stream(self.stream)
-                return result
-        return ""
-
-
-class MusicWake:
-    """Listen for the start of the wake word while the device plays a song."""
-
-    def __init__(self, spotter, keywords, phrase):
-        full, prefix = keywords
-        self.full = WakeStream(spotter, full)
-        self.prefix = WakeStream(spotter, prefix) if prefix else None
+    def __init__(self, phrase, full, prefix):
         self.phrase = phrase
-        self.repeated = phrase[:2] * 2 == phrase
+        self.full = full
+        self.prefix = prefix
         self.frames = 0
         self.last_prefix = -math.inf
 
-    def feed(self, samples, player):
+    def feed(self, samples):
         self.frames += 1
-        full = self.full.feed(samples)
-        if full:
-            return full
-        partial = self.prefix.feed(samples) if self.prefix else ""
-        if partial != "music-prefix":
-            return partial
+        hit = self.full.feed(samples) or self.prefix.feed(samples)
+        if hit != "music-prefix":
+            if hit:
+                self.last_prefix = -math.inf
+            return hit
         gap = (self.frames - self.last_prefix) * FRAME_BYTES / (2 * SAMPLE_RATE)
         self.last_prefix = self.frames
-        player.make_room_for_voice()
-        logging.info("音乐中听到唤醒词开头，短暂降低播放音量")
-        if self.repeated and 0.24 <= gap <= 2.0:
+        if 0.24 <= gap <= 2.0:
             self.last_prefix = -math.inf
             return self.phrase
         return ""
@@ -140,18 +122,14 @@ class WakeDetector:
         self.music = music
         self.alarms = alarms
         self.open_recorder = open_raw
-        self.spotter = wake_word.spotter
-        self.stream = WakeStream(self.spotter)
+        self.aec_stream = None
         self.raw_capture = None
         self.raw_stream = None
-        self.music_wake = None
         self.music_generation = None
         self.aec_buffer = bytearray()
         self.raw_buffer = bytearray()
         self.raw_retry_at = 0.0
         self.raw_started = 0.0
-        self.raw_enabled = True
-        self.aec_enabled = True
 
     def __enter__(self):
         return self
@@ -164,7 +142,6 @@ class WakeDetector:
             try:
                 self.raw_capture = self.open_recorder(RAW_CAPTURE_SOURCE)
                 os.set_blocking(self.raw_capture.stdout.fileno(), False)
-                self.raw_stream = WakeStream(self.spotter)
                 self.raw_started = time.monotonic()
             except Exception as error:
                 logging.warning("启动原始麦克风流失败: %s", error)
@@ -172,11 +149,18 @@ class WakeDetector:
 
     def close_raw(self, retry=True):
         capture, self.raw_capture = self.raw_capture, None
-        self.raw_stream = self.music_wake = None
+        self.raw_stream = None
         self.raw_buffer.clear()
         self.raw_retry_at = time.monotonic() + 5 if retry else 0
         if capture is not None:
             threading.Thread(target=stop_process, args=(capture,), name="raw-capture-close", daemon=True).start()
+
+    def samples(self, frame, source, gain):
+        peak = self.mic.levels[source] = frame_level(frame)
+        # Leave headroom for loud syllables and speaker peaks, without changing playback.
+        if self.music_generation is not None and peak * gain > 100:
+            gain = 100 / peak
+        return pcm_to_floats(frame, gain)
 
     def read_raw(self, allowed):
         capture = self.raw_capture
@@ -200,38 +184,23 @@ class WakeDetector:
             elif time.monotonic() - max(self.raw_started, mic.raw_progress) > 2:
                 raise RuntimeError("raw microphone stream timed out")
             if not allowed:
-                self.music_wake = None
                 self.raw_buffer.clear()
-                if self.raw_enabled:
-                    self.raw_stream = WakeStream(self.spotter)
-                self.raw_enabled = False
+                self.raw_stream = None
                 return ""
-            self.raw_enabled = True
-            limit = FRAME_BYTES * 8
+            # Keep a whole name through a short playback stall. Catch up two frames
+            # at a time so raw decoding cannot starve the echo-cancelled microphone.
+            limit = FRAME_BYTES * (25 if self.music_generation is not None else 8)
             if len(self.raw_buffer) > limit:
                 drop = (len(self.raw_buffer) - limit + FRAME_BYTES - 1) // FRAME_BYTES * FRAME_BYTES
-                self.music_wake = None
                 mic.raw_dropped_frames += drop // FRAME_BYTES
                 del self.raw_buffer[:drop]
-                self.raw_stream = WakeStream(self.spotter)
-            player = self.music.player
-            keywords = self.wake_word.music_keywords
-            if self.session.phase != "idle" or player.state != "playing" or self.alarms.ringing:
-                if self.music_wake is not None:
-                    self.music_wake = None
-                    self.raw_stream = WakeStream(self.spotter)
-            elif keywords and (self.music_wake is None or self.music_generation != player.generation):
-                self.music_wake = MusicWake(self.spotter, keywords, self.wake_word.phrase)
-                self.music_generation = player.generation
-            while len(self.raw_buffer) >= FRAME_BYTES:
+                self.raw_stream = None
+            if self.raw_stream is None:
+                self.raw_stream = self.wake_word.stream(self.music_generation is not None, raw=True)
+            for _ in range(min(2, len(self.raw_buffer) // FRAME_BYTES)):
                 frame = bytes(self.raw_buffer[:FRAME_BYTES])
                 del self.raw_buffer[:FRAME_BYTES]
-                mic.levels["raw"] = frame_level(frame)
-                samples = pcm_to_floats(frame, RAW_GAIN)
-                if self.music_wake is not None:
-                    detected = self.music_wake.feed(samples, player)
-                else:
-                    detected = self.raw_stream.feed(samples)
+                detected = self.raw_stream.feed(self.samples(frame, "raw", RAW_GAIN))
                 result = result or detected
             return result
         except (OSError, RuntimeError, ValueError) as error:
@@ -251,7 +220,7 @@ class WakeDetector:
         pipes = [capture.stdout]
         if self.raw_capture is not None:
             pipes.append(self.raw_capture.stdout)
-        ready, _, _ = select.select(pipes, [], [], 0.25)
+        ready, _, _ = select.select(pipes, [], [], 0 if len(self.raw_buffer) >= FRAME_BYTES else 0.25)
         frame = None
         if capture.stdout in ready:
             chunk = os.read(capture.stdout.fileno(), FRAME_BYTES - len(self.aec_buffer))
@@ -264,12 +233,28 @@ class WakeDetector:
         if frame is None and time.monotonic() - self.mic.progress > 4:
             raise RuntimeError("microphone stream timed out")
 
+        player = self.music.player
+        playing = session.phase == "idle" and player.state in ("loading", "playing") and not self.alarms.ringing
+        generation = player.generation if playing and self.wake_word.music_keywords else None
+        if generation != self.music_generation:
+            if generation is None or self.music_generation is None:
+                self.aec_stream = self.raw_stream = None
+            elif isinstance(self.raw_stream, RepeatedWake):
+                # A complete wake may span a track change, but two isolated hints may not.
+                self.raw_stream.last_prefix = -math.inf
+            self.music_generation = generation
+
         wake_enabled = session.mic_enabled.is_set() and session.phase not in ("wake", "listen")
-        if self.aec_enabled and not wake_enabled:
-            self.stream = WakeStream(self.spotter)
-        self.aec_enabled = wake_enabled
-        aec = self.stream.feed(pcm_to_floats(frame, AEC_GAIN)) if frame and wake_enabled else ""
-        if aec and (self.music.player.state == "playing" or session.phase == "speak" or self.alarms.ringing):
+        aec = ""
+        if not wake_enabled:
+            self.aec_stream = None
+            if frame:
+                self.mic.levels["aec"] = frame_level(frame)
+        elif frame:
+            if self.aec_stream is None:
+                self.aec_stream = self.wake_word.stream(generation is not None)
+            aec = self.aec_stream.feed(self.samples(frame, "aec", AEC_GAIN))
+        if aec and (player.state == "playing" or session.phase == "speak" or self.alarms.ringing):
             self.read_raw(False)
             return frame, aec, "AEC"
         raw = self.read_raw(wake_enabled and self.wake_word.raw_allowed())

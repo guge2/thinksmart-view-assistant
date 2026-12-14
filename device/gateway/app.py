@@ -8,14 +8,13 @@ import re
 import secrets
 import socket
 import sys
-import tempfile
 import time
 
 from aiohttp import web
 from schema import SERVICES, MODEL_FIELDS, preferences, voice_values, tts_pair, number, config_revision
 
 sys.path.insert(0, '/usr/local/lib/thinksmart-ui')
-from system import Backlight, Settings, read_volume, write_volume, read_wake_phrase, WAKE_PATTERN
+from system import Backlight, Settings, read_volume, write_json, write_volume, read_wake_phrase, WAKE_PATTERN
 
 RUNTIME = Path('/run/thinksmart-gateway')
 WEB = Path(__file__).parent / 'web'
@@ -98,12 +97,9 @@ class Gateway:
             except FileNotFoundError:
                 pass
             ident = secrets.token_hex(16)
-            fd, temporary = tempfile.mkstemp(prefix='.request-', dir=RUNTIME)
+            self.busy = action
             try:
-                with os.fdopen(fd, 'w') as target:
-                    json.dump(dict(fields, id=ident, action=action), target)
-                self.busy = action
-                os.replace(temporary, request_path)
+                write_json(request_path, dict(fields, id=ident, action=action))
                 deadline = time.monotonic() + 110
                 while time.monotonic() < deadline:
                     try:
@@ -119,8 +115,6 @@ class Gateway:
                 raise ValueError('尚未确认维护结果，操作可能仍在进行，请查看服务状态')
             finally:
                 self.busy = None
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
 
     async def service_status(self):
         if time.monotonic() - self.services_at < 5:
@@ -243,9 +237,9 @@ def make_app():
     async def settings(_request):
         try:
             saved = json.loads((RUNTIME / 'config-view.json').read_text())
-            if saved.get('_revision') != config_revision():
-                saved = await gateway.root_action('read')
         except (OSError, ValueError):
+            saved = {}
+        if saved.get('_revision') != config_revision():
             saved = await gateway.root_action('read')
         prefs = await asyncio.to_thread(gateway.current_preferences)
         return web.json_response({'preferences': prefs, 'voice': saved})

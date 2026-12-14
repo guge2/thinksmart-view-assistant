@@ -61,8 +61,9 @@ install -D -m 0644 "$BASE/audio-cd18781y.conf" /etc/modules-load.d/audio-cd18781
 install -D -m 0755 "$BASE/qup-i2c-pinctrl-fix.sh" /usr/local/sbin/qup-i2c-pinctrl-fix.sh
 install -D -m 0644 "$BASE/qup-i2c-pinctrl-fix.service" /etc/systemd/system/qup-i2c-pinctrl-fix.service
 
-install -D -m 0644 "$BASE/ucm/cd-18781y.conf" /usr/share/alsa/ucm2/conf.d/cd-18781y/cd-18781y.conf
-install -D -m 0644 "$BASE/ucm/cd18781y.conf" /usr/share/alsa/ucm2/conf.d/cd18781y/cd18781y.conf
+for card in cd-18781y cd18781y; do
+	install -D -m 0644 "$BASE/ucm/cd-18781y.conf" "/usr/share/alsa/ucm2/conf.d/$card/$card.conf"
+done
 install -D -m 0644 "$BASE/ucm/HiFi.conf" /usr/share/alsa/ucm2/Lenovo/cd-18781y/HiFi.conf
 install -D -m 0644 "$BASE/ucm/HiFi.conf" /usr/share/alsa/ucm2/Qualcomm/cd-18781y/HiFi.conf
 install -D -m 0644 "$BASE/ucm/qualcomm-card.conf" /usr/share/alsa/ucm2/Qualcomm/cd-18781y/cd-18781y.conf

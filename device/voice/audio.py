@@ -10,8 +10,7 @@ import sys
 import threading
 import time
 
-from config import ASSISTANT_ROLE, PLAYBACK_RATE, SAMPLE_RATE
-from music import MUSIC_ROLE
+from config import ASSISTANT_ROLE, MUSIC_ROLE, PLAYBACK_RATE, SAMPLE_RATE
 from playback import PCMPlayer
 
 
@@ -40,14 +39,12 @@ def frame_rms(data):
 def pcm_to_floats(data, gain=1.0):
     """Normalize one s16 frame for recognition, clipping amplified samples to [-1, 1]."""
     scale = gain / 32768.0
-    samples = [value * scale for value in _samples(data)]
-    if gain > 1.0:
-        for i, value in enumerate(samples):
-            if value > 1.0:
-                samples[i] = 1.0
-            elif value < -1.0:
-                samples[i] = -1.0
-    return samples
+    samples = _samples(data)
+    if gain <= 1.0:
+        return [value * scale for value in samples]
+    limit = int(32768 / gain)
+    low = -limit
+    return [-1.0 if v < low else 1.0 if v > limit else v * scale for v in samples]
 
 
 def open_recorder(source):

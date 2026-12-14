@@ -39,7 +39,7 @@ from speak import Speaker
 from speech_link import SpeechLink
 from speech_text import FILLER, compact
 from ui_events import UiPublisher
-from wake import WakeWord, create_keyword_spotter, music_keywords
+from wake import WakeWord
 
 PREVIEW_ID = re.compile(r"[a-f0-9]{24}")
 PREVIEW_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
@@ -73,8 +73,7 @@ class ThinkSmartAssistant:
         self.alarms = AlarmService(ui.emit, on_ring=self.on_alarm_ring, music=self.music)
         self.recipe = RecipeService(ui.emit, self.alarms)
         self.offline_commands = offline.OfflineCommands(KWS_MODEL, OFFLINE_KEYWORDS_FILE, settings.kws_threads)
-        phrase = system.read_wake_phrase()
-        self.wake_word = WakeWord(phrase, create_keyword_spotter(settings), music_keywords(phrase, settings))
+        self.wake_word = WakeWord.from_settings(system.read_wake_phrase(), settings)
         self.mic = Microphone(session, self.wake_word, self.music, self.alarms, self.on_wake, self.on_capture_failure)
         self.recovery = AudioRecovery(self.mic, session, self.music, self.alarms)
         session.interrupted = self.recovery.pending
@@ -167,8 +166,8 @@ class ThinkSmartAssistant:
         threading.Thread(target=self.ducker.duck, name="ducker", daemon=True).start()
 
     def unduck(self):
+        self.music.duck(False)
         if not self.alarms.ringing:
-            self.music.duck(False)
             self.music.release()
         threading.Thread(target=self.ducker.restore, name="ducker-restore", daemon=True).start()
 

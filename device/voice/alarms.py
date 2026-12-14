@@ -14,6 +14,7 @@ import time
 import uuid
 import wave
 
+from audio import stop_process
 from shared import system
 from skills import Result
 
@@ -573,17 +574,12 @@ class AlarmService:
                 process.terminate()
             try:
                 process.stdin.close()
-            except (OSError, BrokenPipeError):
+            except OSError:
                 pass
             try:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                stop_process(process)
         if not (self.silence.is_set() or self.stopped.is_set()) and process.returncode != 0:
             raise RuntimeError("alarm speaker playback failed")
 
@@ -609,12 +605,6 @@ class AlarmService:
                         if self.silence.wait(0.2) or self.stopped.is_set():
                             break
                 finally:
-                    if process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
+                    stop_process(process)
         except (OSError, subprocess.SubprocessError, wave.Error, EOFError):
             logging.exception("提醒内容播报失败")

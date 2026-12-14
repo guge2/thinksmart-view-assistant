@@ -301,7 +301,7 @@ SKILLS = (
         "play_music", "点歌、搜歌手、播放收藏或推荐",
         "搜索并播放歌曲。用户想听歌、点歌、听某位歌手或某种风格的音乐时调用。",
         {"type": "object", "properties": {
-            "query": {"type": "string", "description": "搜索关键词，如“周杰伦 晴天”“陈奕迅”“轻音乐”；想听推荐时留空，想听收藏时填“我喜欢”"},
+            "query": {"type": "string", "description": "点名歌曲时保留歌手和歌名，如“周杰伦的《晴天》”。也可填歌手或风格。只想听歌时留空，优先播放收藏。明确要推荐填“推荐”，只听收藏填“我喜欢”。"},
         }, "required": ["query"]},
         phrases=(_play,),
     ),

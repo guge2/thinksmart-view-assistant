@@ -10,7 +10,7 @@ import threading
 import time
 from collections import deque
 
-from audio import frame_level, open_recorder, stop_process
+from audio import open_recorder, stop_process
 from config import ECHO_CANCEL_SOURCE, RECOVERY_STATE_FILE, SAMPLE_RATE
 from playback import AudioStalled
 from shared import system
@@ -139,7 +139,6 @@ class Microphone:
         return self.alive() and not self.stop.is_set() and time.monotonic() - self.progress > seconds
 
     def _track(self, frame):
-        self.levels["aec"] = frame_level(frame)
         self.progress = time.monotonic()
         self.clock_bytes += len(frame)
         elapsed = self.progress - self.clock_start

@@ -64,20 +64,27 @@ def safe_config():
     for key, field in VOICE_FIELDS.items():
         value = env.get(field[0], field[1])
         data[key] = float(value) if len(field) == 4 else value
-    data.update(chat_provider='bailian', chat_services=['bailian'], expert_provider='', expert_configured=False)
-    for name in ('chat', 'expert'):
+    if 'THINKSMART_CHAT_PROVIDER' not in env and data['chat_model'] != VOICE_FIELDS['chat_model'][1]:
+        data['chat_provider'] = 'bailian'
+
+    def credential(name):
         path = ROOT / (name + '.json')
-        if path.exists():
-            saved = json.loads(path.read_text())
-            data[name + '_model'] = saved.get('model', '')
-            data[name + '_provider'] = saved.get('provider', 'bailian' if name == 'chat' else 'openai')
-            if name == 'chat':
-                if data['chat_provider'] not in data['chat_services']:
-                    data['chat_services'].append(data['chat_provider'])
-            if name == 'expert':
-                data['expert_configured'] = bool(saved.get('api_key'))
-    if data['expert_configured'] and data['expert_provider'] == 'openai' and 'openai' not in data['chat_services']:
-        data['chat_services'].append('openai')
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    chat, expert = credential('chat'), credential('expert')
+    provider = chat.get('provider', 'bailian')
+    expert_provider = expert.get('provider', 'openai') if expert.get('api_key') else ''
+    services = ['bailian']
+    if provider not in services:
+        services.append(provider)
+    if expert_provider == 'openai' and 'openai' not in services:
+        services.append('openai')
+    data.update(chat_services=services, expert_provider=expert_provider, expert_configured=bool(expert_provider))
+    if expert_provider != 'openai':
+        data['expert_model'] = expert.get('model', '') if expert_provider else ''
+    if data['chat_provider'] != 'openai' or expert_provider != 'openai':
+        fallback = 'qwen3.8-flash' if data['chat_provider'] == 'openai' else data['chat_model']
+        data.update(chat_provider=provider, chat_model=chat.get('model') or fallback)
     for key in MODEL_FIELDS:
         if VOICE_FIELDS[key][0] in overrides:
             data[key] = overrides[VOICE_FIELDS[key][0]]
@@ -128,30 +135,26 @@ def ready_voice():
 def configure(values):
     values = model_values(voice_values(values), safe_config())
     deferred = values.keys() <= MODEL_FIELDS
-    wanted = dict(values)
-    changes = {}
     env = env_values(OVERRIDES)
     for key, value in values.items():
         env[VOICE_FIELDS[key][0]] = str(value)
-    changes[OVERRIDES] = (''.join(f'{key}={value}\n' for key, value in sorted(env.items())).encode(), 0o644)
-    backups = {path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None for path in changes}
+    content = ''.join(f'{key}={value}\n' for key, value in sorted(env.items()))
+    backup = (OVERRIDES.read_bytes(), stat.S_IMODE(OVERRIDES.stat().st_mode)) if OVERRIDES.exists() else None
     try:
-        for path, (content, mode) in changes.items():
-            atomic(path, content, mode)
+        atomic(OVERRIDES, content.encode(), 0o644)
         if deferred:
             return publish_config()
         run('/usr/bin/systemctl', 'restart', SERVICES['voice'])
         health = ready_voice()
         effective = dict(health.get('configuration', {}), **health.get('models', {}))
-        if any(effective.get(key) != value for key, value in wanted.items()):
+        if any(effective.get(key) != value for key, value in values.items()):
             raise RuntimeError('运行进程没有加载全部新配置')
     except Exception:
         logging.exception('应用语音配置失败，正在恢复原配置')
-        for path, old in backups.items():
-            if old is None:
-                path.unlink(missing_ok=True)
-            else:
-                atomic(path, old[0], old[1])
+        if backup is None:
+            OVERRIDES.unlink(missing_ok=True)
+        else:
+            atomic(OVERRIDES, *backup)
         if not deferred:
             try:
                 run('/usr/bin/systemctl', 'restart', SERVICES['voice'])

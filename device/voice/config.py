@@ -6,7 +6,7 @@ import logging
 import math
 import os
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 SAMPLE_RATE = 16000
 FRAME_BYTES = 1280  # 40 ms of 16 kHz s16 mono
@@ -26,7 +26,9 @@ MIC_STATE_FILE = "/run/thinksmart-keys/mic-state"
 MODEL_OVERRIDES = "/etc/thinksmart-voice/gateway.conf"
 RECOVERY_STATE_FILE = "/data/thinksmart/music/audio-recovery.json"
 ASSISTANT_ROLE = "Assistant"
+MUSIC_ROLE = "Music"
 REGION = "cn-beijing"
+ASTRA_MODEL = "gpt-6.3-astra"
 
 DEFAULT_SYSTEM_PROMPT = (
     "你是运行在联想ThinkSmart独立设备上的语音助手。"
@@ -41,10 +43,9 @@ def _env(environ, name, default, cast=float):
         return default
     try:
         value = cast(raw)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError
     except ValueError:
-        logging.warning("配置 %s=%r 无效，改用默认值 %r", name, raw, default)
-        return default
-    if isinstance(value, float) and not math.isfinite(value):
         logging.warning("配置 %s=%r 无效，改用默认值 %r", name, raw, default)
         return default
     return value
@@ -86,7 +87,9 @@ class Settings:
     speech_rate: float = 1.5
     thinking: bool = True
     asr_model: str = "qwen-audio-3.1-asr-flash-message"
-    chat_model: str = "qwen3.8-flash"
+    chat_provider: str = "openai"
+    chat_model: str = ASTRA_MODEL
+    expert_model: str = ASTRA_MODEL
     tts_model: str = "qwen-audio-3.1-tts-flash"
     tts_voice: str = "longxiaocheng_v3.1"
 
@@ -94,6 +97,7 @@ class Settings:
     def from_env(cls, environ=None):
         env = os.environ if environ is None else environ
         d = cls()
+        chat_model = env.get("THINKSMART_CHAT_MODEL") or d.chat_model
         return cls(
             kws_score=_env(env, "THINKSMART_KWS_SCORE", d.kws_score),
             kws_threshold=_env(env, "THINKSMART_KWS_THRESHOLD", d.kws_threshold),
@@ -113,7 +117,9 @@ class Settings:
             speech_rate=clamp_rate(env.get("THINKSMART_TTS_RATE", d.speech_rate)),
             thinking=_flag(env, "THINKSMART_THINKING"),
             asr_model=env.get("THINKSMART_ASR_MODEL") or d.asr_model,
-            chat_model=env.get("THINKSMART_CHAT_MODEL") or d.chat_model,
+            chat_provider=env.get("THINKSMART_CHAT_PROVIDER") or (d.chat_provider if chat_model == ASTRA_MODEL else "bailian"),
+            chat_model=chat_model,
+            expert_model=env.get("THINKSMART_EXPERT_MODEL") or d.expert_model,
             tts_model=env.get("THINKSMART_TTS_MODEL") or d.tts_model,
             tts_voice=env.get("THINKSMART_TTS_VOICE") or d.tts_voice,
         )
@@ -180,12 +186,19 @@ class Models:
 
     @classmethod
     def initial(cls, settings, chat, expert):
-        expert_model = expert.get("model") if expert.get("api_key") else None
+        expert_provider = expert.get("provider", "openai") if expert.get("api_key") else None
+        expert_model = settings.expert_model if expert_provider == "openai" else expert.get("model")
+        # OpenAI uses the expert credential for both roles. A Bailian-only installation
+        # must never send an OpenAI model name to the Bailian endpoint.
+        provider, model = settings.chat_provider, settings.chat_model
+        if provider != "openai" or expert_provider != "openai":
+            model = chat.get("model") or ("qwen3.8-flash" if provider == "openai" else model)
+            provider = chat.get("provider", "bailian")
         return cls(
-            chat_provider=chat.get("provider", "bailian"),
-            chat_model=chat.get("model") or settings.chat_model,
-            expert_model=expert_model,
-            expert_provider=expert.get("provider", "openai") if expert_model else None,
+            chat_provider=provider,
+            chat_model=model,
+            expert_model=expert_model if expert_provider else None,
+            expert_provider=expert_provider,
             asr_model=settings.asr_model,
             tts_model=settings.tts_model,
             tts_voice=settings.tts_voice,
@@ -200,9 +213,6 @@ class Models:
         for key, value in values.items():
             setattr(self, key, value)
         return changed
-
-    def as_dict(self):
-        return {f.name: getattr(self, f.name) for f in fields(self)}
 
 
 def read_model_overrides(defaults, path=MODEL_OVERRIDES):

@@ -1,5 +1,6 @@
 import time
 import unittest
+from unittest.mock import Mock
 
 from brain import HISTORY_TURNS, MAX_STEPS, Brain
 
@@ -111,6 +112,15 @@ class BrainTest(unittest.TestCase):
         redacted = brain._describe_error("leaked sk-or-secret-1 and sk-bailian-2")
         self.assertNotIn("sk-or-secret-1", redacted)
         self.assertNotIn("sk-bailian-2", redacted)
+
+    def test_astra_high_for_both_roles(self):
+        for model, expert, effort in (("gpt-6.3-astra", False, "high"), ("gpt-6.3-astra", True, "high"),
+                                      ("gpt-6.2-sol", False, "medium")):
+            profile = {"baseUrl": "https://example.com/v1", "apiKey": "test", "model": model, "reasoningEffort": "low"}
+            self.brain._iter_sse = Mock(return_value=iter([{"type": "response.completed"}]))
+            list(self.brain._stream_responses(profile, "", False, None, expert, 10, lambda: None))
+            payload = self.brain._iter_sse.call_args.args[2]
+            self.assertEqual((payload["model"], payload["reasoning"]["effort"]), (model, effort))
 
     def test_stream_completions_rejects_truncated_stream(self):
         self.brain._iter_sse = lambda *args, **kwargs: iter([

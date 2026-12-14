@@ -51,7 +51,7 @@ try {
         -o "UserKnownHostsFile=$knownHosts" `
         -o 'IdentitiesOnly=yes' `
         -i $sshKey `
-        'thinksmart@192.168.0.109' `
+        'thinksmart@192.168.0.105' `
         'base64 -d -i | sudo -n /usr/local/sbin/thinksmart-configure-voice'
 
     $result = $LASTEXITCODE

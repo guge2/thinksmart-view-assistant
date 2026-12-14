@@ -13,7 +13,7 @@ foreach ($required in @($sshExe, $scpExe, $sshKey, $knownHosts)) {
 }
 $sshOptions = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'IdentitiesOnly=yes',
     '-o', 'StrictHostKeyChecking=yes', '-o', "UserKnownHostsFile=$knownHosts", '-i', $sshKey)
-$device = 'thinksmart@192.168.0.109'
+$device = 'thinksmart@192.168.0.105'
 $stage = '/data/thinksmart/proxy-upload'
 
 function Assert-ExitCode {

@@ -8,7 +8,6 @@ from concurrent.futures import TimeoutError as FutureTimeout
 
 from music import CommandCancelled as TurnCancelled
 
-PHASES = ("idle", "wake", "listen", "think", "speak")
 # Two wake hits closer than this are one wake word.
 WAKE_COOLDOWN_SECONDS = 2
 

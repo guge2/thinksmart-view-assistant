@@ -21,39 +21,28 @@ MODEL_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/$M
 UI_SRC="$BASE/../ui"
 UI_ROOT=/usr/local/lib/thinksmart-ui
 UI_DATA=/data/thinksmart/ui
-# The display entry point; every module next to it is installed with it.
-UI_MODULES="app.py system.py"
 CLOCK_SRC="$BASE/../clock"
 AUDIO_SRC="$BASE/../audio"
 GATEWAY_SRC="$BASE/../gateway"
 GATEWAY_ROOT=/usr/local/lib/thinksmart-gateway
 GATEWAY_UNITS="thinksmart-gateway.service thinksmart-gateway-maintenance.path thinksmart-gateway-maintenance.service"
-for file in app.py helper.py schema.py web/index.html web/app.js web/style.css $GATEWAY_UNITS; do
-    if [ ! -f "$GATEWAY_SRC/$file" ]; then
-        echo "缺少管理网关文件：$GATEWAY_SRC/$file" >&2
-        exit 1
-    fi
-done
+CLOCK_UNITS="thinksmart-clock-restore.service thinksmart-clock-save.service thinksmart-clock-save.timer"
+CONFIG_TOOLS="voice chat expert"
 
-for file in thinksmart-volume-keys thinksmart-volume-keys.service; do
-    if [ ! -f "$AUDIO_SRC/$file" ]; then
-        echo "缺少硬件输入服务：$AUDIO_SRC/$file" >&2
-        exit 1
-    fi
-done
+require_files() {
+    for file in $2; do
+        if [ ! -f "$1/$file" ]; then
+            echo "缺少安装文件：$1/$file" >&2
+            exit 1
+        fi
+    done
+}
 
-for module in $UI_MODULES; do
-	if [ ! -f "$UI_SRC/$module" ]; then
-		echo "缺少界面源文件：$UI_SRC/$module" >&2
-		exit 1
-	fi
-done
-for file in thinksmart-clock.py thinksmart-clock-restore.service thinksmart-clock-save.service thinksmart-clock-save.timer; do
-	if [ ! -f "$CLOCK_SRC/$file" ]; then
-		echo "缺少时间服务源文件：$CLOCK_SRC/$file" >&2
-		exit 1
-	fi
-done
+require_files "$BASE" "assistant.py configure.py set-wake-word.sh"
+require_files "$GATEWAY_SRC" "app.py helper.py schema.py web/index.html web/app.js web/style.css $GATEWAY_UNITS"
+require_files "$AUDIO_SRC" "thinksmart-volume-keys thinksmart-volume-keys.service"
+require_files "$UI_SRC" "app.py system.py"
+require_files "$CLOCK_SRC" "thinksmart-clock.py $CLOCK_UNITS"
 
 install -d -o root -g root -m 0755 "$DATA_ROOT" "$MODEL_ROOT" "$CACHE_ROOT"
 STAGE=$(mktemp -d "$DATA_ROOT/install-XXXXXXXX")
@@ -69,30 +58,24 @@ if [ -L "$VENV" ]; then
 fi
 COMMIT=0
 VENV_SWAPPED=0
-VOICE_ACTIVE=0
-UI_ACTIVE=0
-WAKE_ACTIVE=0
-KEYS_ACTIVE=0
-GATEWAY_ACTIVE=0
-MAINTENANCE_ACTIVE=0
-systemctl is-active --quiet thinksmart-voice.service && VOICE_ACTIVE=1
-systemctl is-active --quiet thinksmart-ui.service && UI_ACTIVE=1
-systemctl is-active --quiet thinksmart-wake-request.path && WAKE_ACTIVE=1
-systemctl is-active --quiet thinksmart-volume-keys.service && KEYS_ACTIVE=1
-systemctl is-active --quiet thinksmart-gateway.service && GATEWAY_ACTIVE=1
-systemctl is-active --quiet thinksmart-gateway-maintenance.path && MAINTENANCE_ACTIVE=1
+ACTIVE_UNITS=""
+for unit in thinksmart-volume-keys.service thinksmart-voice.service thinksmart-ui.service \
+            thinksmart-wake-request.path thinksmart-gateway-maintenance.path thinksmart-gateway.service; do
+    if systemctl is-active --quiet "$unit"; then
+        ACTIVE_UNITS="$ACTIVE_UNITS $unit"
+    fi
+done
 TARGETS="$APP_ROOT $UI_ROOT /usr/local/lib/thinksmart-clock
 /etc/thinksmart-voice.conf /etc/thinksmart-ui.conf
 /etc/thinksmart-voice/wake-phrase $DATA_ROOT/keywords.txt $DATA_ROOT/offline-keywords.txt
-/usr/local/sbin/thinksmart-configure-voice /usr/local/sbin/thinksmart-configure-chat
-/usr/local/sbin/thinksmart-configure-expert /usr/local/sbin/thinksmart-set-wake-word
+/usr/local/sbin/thinksmart-set-wake-word
 /etc/systemd/system/thinksmart-voice.service /etc/systemd/system/thinksmart-ui.service
 /etc/systemd/system/thinksmart-wake-request.path /etc/systemd/system/thinksmart-wake-request.service
-/etc/systemd/system/thinksmart-clock-restore.service /etc/systemd/system/thinksmart-clock-save.service
-/etc/systemd/system/thinksmart-clock-save.timer /etc/udev/rules.d/70-thinksmart-backlight.rules"
+/etc/udev/rules.d/70-thinksmart-backlight.rules"
 TARGETS="$TARGETS /usr/local/bin/thinksmart-volume-keys /etc/systemd/system/thinksmart-volume-keys.service"
 TARGETS="$TARGETS $GATEWAY_ROOT"
-for unit in $GATEWAY_UNITS; do TARGETS="$TARGETS /etc/systemd/system/$unit"; done
+for tool in $CONFIG_TOOLS; do TARGETS="$TARGETS /usr/local/sbin/thinksmart-configure-$tool"; done
+for unit in $GATEWAY_UNITS $CLOCK_UNITS; do TARGETS="$TARGETS /etc/systemd/system/$unit"; done
 rollback() {
     result=$?
     trap - EXIT HUP INT TERM
@@ -114,12 +97,7 @@ rollback() {
             fi
         fi
         systemctl daemon-reload || true
-        [ "$KEYS_ACTIVE" -ne 1 ] || systemctl start thinksmart-volume-keys.service || true
-        [ "$VOICE_ACTIVE" -ne 1 ] || systemctl start thinksmart-voice.service || true
-        [ "$UI_ACTIVE" -ne 1 ] || systemctl start thinksmart-ui.service || true
-        [ "$WAKE_ACTIVE" -ne 1 ] || systemctl start thinksmart-wake-request.path || true
-        [ "$MAINTENANCE_ACTIVE" -ne 1 ] || systemctl start thinksmart-gateway-maintenance.path || true
-        [ "$GATEWAY_ACTIVE" -ne 1 ] || systemctl start thinksmart-gateway.service || true
+        for unit in $ACTIVE_UNITS; do systemctl start "$unit" || true; done
     fi
     if [ "$result" -ne 0 ]; then
         rm -rf "$STAGE"
@@ -202,18 +180,18 @@ install -m 0644 "$STAGE/offline-keywords.txt" "$DATA_ROOT/offline-keywords.txt"
 
 install -d -m 0755 "$APP_ROOT" "$DATA_ROOT" "$MODEL_ROOT" "$CACHE_ROOT"
 install -d -m 0755 /etc/thinksmart-voice
-# Every module but the configure_* tools, which go to /usr/local/sbin; modules no longer shipped are removed.
+# Remove modules no longer shipped. The configuration commands go in /usr/local/sbin.
 rm -f "$APP_ROOT"/*.py
 rm -rf "$APP_ROOT/__pycache__"
 for module in "$BASE"/*.py; do
-    case "$(basename -- "$module")" in configure_*) continue ;; esac
+    [ "$module" != "$BASE/configure.py" ] || continue
     install -m 0644 "$module" "$APP_ROOT/"
 done
 chmod 0755 "$APP_ROOT/assistant.py"
 install -d -o thinksmart -g thinksmart -m 0700 /data/thinksmart/music
-install -m 0755 "$BASE/configure_voice.py" /usr/local/sbin/thinksmart-configure-voice
-install -m 0755 "$BASE/configure_chat.py" /usr/local/sbin/thinksmart-configure-chat
-install -m 0755 "$BASE/configure_expert.py" /usr/local/sbin/thinksmart-configure-expert
+for tool in $CONFIG_TOOLS; do
+    install -m 0755 "$BASE/configure.py" "/usr/local/sbin/thinksmart-configure-$tool"
+done
 install -m 0755 "$BASE/set-wake-word.sh" /usr/local/sbin/thinksmart-set-wake-word
 install -m 0644 "$BASE/thinksmart-voice.service" /etc/systemd/system/thinksmart-voice.service
 install -d -m 0755 "$GATEWAY_ROOT" "$GATEWAY_ROOT/web"
@@ -228,7 +206,7 @@ fi
 
 install -d -m 0755 /usr/local/lib/thinksmart-clock
 install -m 0644 "$CLOCK_SRC/thinksmart-clock.py" /usr/local/lib/thinksmart-clock/thinksmart-clock.py
-for unit in thinksmart-clock-restore.service thinksmart-clock-save.service thinksmart-clock-save.timer; do
+for unit in $CLOCK_UNITS; do
 	install -m 0644 "$CLOCK_SRC/$unit" "/etc/systemd/system/$unit"
 done
 

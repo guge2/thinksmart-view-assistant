@@ -63,6 +63,11 @@ class ModelTests(unittest.TestCase):
         values = S.model_values({"chat_model": "moonshotai/kimi-k2.6"}, dict(CURRENT))
         self.assertEqual(values["chat_provider"], "openrouter")
 
+    def test_astra_for_chat_and_expert(self):
+        configured = dict(CURRENT, chat_services=["bailian", "openai"], expert_configured=True)
+        values = S.model_values({"chat_model": "gpt-6.3-astra", "expert_model": "gpt-6.3-astra"}, configured)
+        self.assertEqual(values["chat_provider"], "openai")
+
     def test_model_values_rejects(self):
         cases = [{"chat_model": "gpt-6.2-sol"},  # OpenAI is not configured for chat
                  {"expert_model": "gpt-6.2-sol"},  # no expert credential

@@ -3,7 +3,7 @@ import struct
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import device_stubs  # noqa: F401
 import session as S
@@ -56,6 +56,20 @@ class WakeGuardTests(unittest.TestCase):
 
 
 class MusicWakeTests(unittest.TestCase):
+    def test_only_raw_music_streams_get_staggered_start_times(self):
+        spotter = Mock()
+        spotter.is_ready.return_value = False
+        aec, full, half, idle = [Mock() for _ in range(4)]
+        spotter.create_stream.side_effect = [aec, full, half, idle]
+        word = wake.WakeWord("小度小度", spotter, ("full", "half"))
+        word.stream(True)
+        word.stream(True, raw=True)
+        word.stream(False, raw=True)
+        aec.accept_waveform.assert_not_called()
+        idle.accept_waveform.assert_not_called()
+        for stream, frames in ((full, 3), (half, 5)):
+            stream.accept_waveform.assert_called_once_with(wake.SAMPLE_RATE, [0.0] * (frames * FRAME_BYTES // 2))
+
     def test_gain_matches_the_original_for_every_s16_sample(self):
         values = range(-32768, 32768)
         data = struct.pack("<65536h", *values)
@@ -63,26 +77,23 @@ class MusicWakeTests(unittest.TestCase):
             expected = [max(-1.0, min(1.0, value / 32768 * gain)) for value in values]
             self.assertEqual(wake.pcm_to_floats(data, gain), expected)
 
-    def test_music_prefix_quiets_song_but_needs_confirmation(self):
-        player = Mock()
-        stream = wake.MusicWake(Mock(), ("full", "prefix"), "小度小度")
+    def test_repeated_name_needs_two_separate_hits(self):
+        stream = wake.WakeWord("小度小度", Mock(), ("full", "prefix")).stream(True, raw=True)
         stream.full.feed = Mock(return_value="")
         stream.prefix.feed = Mock(return_value="music-prefix")
-        self.assertEqual(stream.feed([], player), "")
-        player.make_room_for_voice.assert_called_once()
+        self.assertEqual(stream.feed([]), "")
+        self.assertEqual(stream.feed([]), "")
         stream.frames += 12
-        self.assertEqual(stream.feed([], player), "小度小度")
+        self.assertEqual(stream.feed([]), "小度小度")
+        self.assertEqual(stream.feed([]), "")
         stream.frames += 90
-        self.assertEqual(stream.feed([], player), "")
+        self.assertEqual(stream.feed([]), "")
 
-    def test_custom_name_requires_its_own_ending(self):
-        stream = wake.MusicWake(Mock(), ("full", "prefix"), "小爱同学")
-        stream.full.feed = Mock(return_value="")
-        stream.prefix.feed = Mock(side_effect=["music-prefix", "music-prefix", "小爱同学"])
-        for _ in range(2):
-            stream.frames += 12
-            self.assertEqual(stream.feed([], Mock()), "")
-        self.assertEqual(stream.feed([], Mock()), "小爱同学")
+    def test_custom_name_uses_only_the_full_keyword(self):
+        settings = SimpleNamespace(kws_score=1.0, kws_threshold=0.25)
+        with patch.object(wake.sherpa_onnx, "text2token", return_value=[["x"]]) as tokens:
+            self.assertEqual(wake.music_keywords("小爱同学", settings), ("x :2 #0.16 @小爱同学", None))
+        self.assertEqual(tokens.call_args.args[0], ["小爱同学"])
 
     def test_music_keywords_need_a_chinese_name(self):
         settings = SimpleNamespace(kws_score=1.0, kws_threshold=0.25)
@@ -94,6 +105,59 @@ class MusicWakeTests(unittest.TestCase):
 
 
 class DetectorTests(unittest.TestCase):
+    def test_music_boosts_both_mics_without_turning_down_the_player(self):
+        session = Session()
+        session.mic_enabled.set()
+        player = Mock(state="playing", generation=1)
+        spotter = Mock()
+        spotter.is_ready.return_value = False
+        word = wake.WakeWord("小度小度", spotter, ("full", "half"))
+        mic = SimpleNamespace(progress=time.monotonic(), raw_progress=0, levels={}, raw_dropped_frames=0)
+        aec, aec_write = os.pipe()
+        raw, raw_write = os.pipe()
+        self.addCleanup(os.close, aec_write)
+        self.addCleanup(os.close, raw_write)
+        aec, raw = self.enter_pipe(aec), self.enter_pipe(raw)
+        detector = wake.WakeDetector(mic, session, word, SimpleNamespace(player=player),
+                                     SimpleNamespace(ringing=False), open_raw=lambda _: raw)
+
+        def poll():
+            os.write(aec_write, bytes(FRAME_BYTES))
+            os.write(raw_write, bytes(FRAME_BYTES))
+            return detector.poll(aec)[1:]
+
+        self.assertEqual(poll()[0], "")
+        self.assertEqual(spotter.create_stream.call_args_list, [call("full"), call("full"), call("half")])
+        detector.raw_stream.prefix.feed = Mock(return_value="music-prefix")
+        self.assertEqual(poll()[0], "")
+        self.assertEqual(player.mock_calls, [])
+        previous = detector.raw_stream
+        player.generation += 1
+        player.state = "loading"
+        previous.frames += 12
+        self.assertEqual(poll()[0], "")
+        player.state = "playing"
+        poll()
+        self.assertIs(detector.raw_stream, previous)
+        os.write(raw_write, bytes(10 * FRAME_BYTES))
+        for _ in range(5):
+            detector.poll(aec)
+        self.assertEqual((mic.raw_dropped_frames, len(detector.raw_buffer)), (0, 0))
+        self.assertIs(detector.raw_stream, previous)
+        detector.aec_stream.feed = Mock(return_value="小度小度")
+        self.assertEqual(poll(), ("小度小度", "AEC"))
+        player.state = "paused"
+        poll()
+        self.assertEqual(spotter.create_stream.call_args_list[-2:], [call(None), call(None)])
+
+    def test_playback_peaks_do_not_clip_loud_syllables(self):
+        mic = SimpleNamespace(levels={})
+        detector = wake.WakeDetector(mic, Session(), Mock(), Mock(), Mock())
+        detector.music_generation = 1
+        frame = struct.pack("<3h", 8192, 16384, -24576)
+        self.assertEqual(detector.samples(frame, "raw", 4), [1/3, 2/3, -1.0])
+        self.assertEqual(mic.levels["raw"], 75)
+
     def test_raw_hit_while_aec_frame_is_incomplete(self):
         session = Session()
         session.mic_enabled.set()

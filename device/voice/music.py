@@ -18,6 +18,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
+from audio import stop_process
+from config import MUSIC_ROLE
 from shared import system
 from skills import MODES, PUNCT, Result
 
@@ -26,7 +28,6 @@ MUSIC_ROOT = "/data/thinksmart/music"
 CREDENTIAL_FILE = f"{MUSIC_ROOT}/qq-credential.json"
 DEVICE_FILE = f"{MUSIC_ROOT}/qq-device.json"
 SETTINGS_FILE = f"{MUSIC_ROOT}/settings.json"
-MUSIC_ROLE = "Music"
 # Keep each PCM write within PIPE_BUF so stopping pw-cat cannot split a block.
 PCM_BLOCK_BYTES = 4096
 # Audio pw-cat has taken from the pipe but not yet played: the PipeWire quantum
@@ -52,7 +53,7 @@ MAX_DOWNLOAD_BYTES = 40 * 1024 * 1024
 URL_LIFETIME = 600
 LYRIC_LIMIT = 15000
 FAVORITE_WORDS = ("我喜欢", "我喜欢的", "我的收藏", "收藏", "我收藏的", "红心", "我的红心", "我的歌单")
-GENERIC_WORDS = ("", "音乐", "歌", "歌曲", "首歌", "一首歌", "点音乐", "点歌", "些歌", "推荐", "推荐歌曲", "随便", "随机")
+GENERIC_WORDS = ("", "音乐", "歌", "歌曲", "首歌", "一首歌", "点音乐", "点歌", "些歌", "随便", "随机")
 MODE_NAMES = {"shuffle": "随机播放", "order": "顺序播放", "repeat_one": "单曲循环"}
 
 
@@ -63,10 +64,12 @@ def plain(text):
 
 def clean_query(text):
     query = re.sub(r"\s+", " ", str(text or "")).strip()
-    query = re.sub(r"^[，。！？、；：,.!?;:~～…“”\"'‘’《》〈〉【】\[\]()（）]+|[，。！？、；：,.!?;:~～…“”\"'‘’《》〈〉【】\[\]()（）]+$", "", query).strip()
+    query = query.strip(" ，。！？、；：,.!?;:~～…“”\"'‘’〈〉【】[]()（）")
     compact = PUNCT.sub("", query)
     if compact in FAVORITE_WORDS or re.sub(r"的?(?:歌曲?|音乐)$", "", compact) in FAVORITE_WORDS:
         return "我喜欢"
+    if compact in ("推荐", "推荐歌曲", "推荐音乐"):
+        return "推荐"
     return "" if compact in GENERIC_WORDS else query
 
 
@@ -77,7 +80,7 @@ def read_volume():
 def notify_ui_volume():
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
-            sock.sendto(b'{"e":"hw_volume"}', "/run/thinksmart-ui/events.sock")
+            sock.sendto(b'{"e":"hw_volume"}', system.EVENT_SOCKET)
     except OSError:
         pass
 
@@ -235,7 +238,6 @@ class Player:
         self.notify = notify
         self.duck_level = duck_level
         self.ducked = False
-        self.voice_quiet_until = 0.0
         self.lock = threading.Condition()
         self.mode = mode
         self.queue = []
@@ -249,21 +251,16 @@ class Player:
         self.output = None
         self.history = bytearray()
         self.position = 0.0
-        self.fade = None  # [start, seconds, floor] while the volume ramps up
+        self.alarm_fade_start = None
         threading.Thread(target=self.run, name="music-player", daemon=True).start()
 
-    def make_room_for_voice(self):
-        self.voice_quiet_until = time.monotonic() + 2.0
-
     def playback_gain(self):
-        normal = self.duck_level if self.ducked else 1.0
-        # Leave two seconds for the name, then fade back over 300 ms.
-        recovery = min(1.0, max(0.0, (time.monotonic() - self.voice_quiet_until) / 0.3))
-        return min(normal, 0.12 + 0.88 * recovery)
-
-    def fade_in(self, seconds, floor):
-        """Starts the next audio at floor of full volume, reaching full volume after seconds."""
-        self.fade = [None, seconds, floor]
+        gain = self.duck_level if self.ducked else 1.0
+        start = self.alarm_fade_start
+        if start is None:
+            return gain
+        # Alarm playlists alone ramp up from 15% over 30 seconds.
+        return gain * min(1.0, 0.15 + 0.85 * (time.monotonic() - start) / 30)
 
     def current(self):
         with self.lock:
@@ -303,7 +300,6 @@ class Player:
 
     def interrupt_locked(self, state):
         self.generation += 1
-        self.voice_quiet_until = 0.0
         self.state = state
         self.position = 0.0
         if self.output is not None and self.output.poll() is None:
@@ -325,7 +321,7 @@ class Player:
             rest.sort(key=lambda track: (track["seq"] <= pivot, track["seq"]))
         self.queue[self.index + 1:] = rest
 
-    def play(self, tracks, first=None):
+    def play(self, tracks, first=None, *, alarm=False):
         """tracks is in source order; first (default tracks[0]) plays now, the rest follow the mode."""
         with self.lock:
             tracks = list(tracks)
@@ -335,6 +331,7 @@ class Player:
             self.index = 0
             self.arrange_locked(self.mode == "shuffle")
             self.paused = False
+            self.alarm_fade_start = time.monotonic() if alarm else None
             self.interrupt_locked("loading")
         self.changed()
 
@@ -351,7 +348,6 @@ class Player:
                 return False
             self.paused = True
             self.state = "paused"
-            self.voice_quiet_until = 0.0
             if self.output is not None and self.output.poll() is None:
                 self.output.terminate()
             self.lock.notify_all()
@@ -388,6 +384,7 @@ class Player:
     def stop(self):
         with self.lock:
             self.sleep_until = self.sleep_mono = None
+            self.alarm_fade_start = None
             if self.state == "stopped":
                 return False
             self.paused = False
@@ -509,14 +506,6 @@ class Player:
                         return "interrupted"
                     continue
                 wanted = self.playback_gain()
-                fade = self.fade
-                if fade is not None:
-                    fade[0] = fade[0] or time.monotonic()
-                    progress = (time.monotonic() - fade[0]) / fade[1]
-                    if progress >= 1:
-                        self.fade = None
-                    else:
-                        wanted *= fade[2] + (1 - fade[2]) * progress
                 if gain is None or abs(wanted - gain) > 0.01:
                     decoder.volume(wanted)
                     gain = wanted
@@ -550,28 +539,22 @@ class Player:
                     self.position = frames / rate
                 if code == Mpg123.NEED_MORE:
                     chunk = download.get(fed, alive)
-                    if chunk is None:
-                        if not alive():
-                            break
-                        if download.error is not None:
-                            logging.warning("歌曲下载失败：%s", download.error)
-                        if not written:
-                            return "failed"
-                        self.finish_output()
-                        return "ended"
-                    fed += 1
-                    decoder.feed(chunk)
-                elif code == Mpg123.DONE:
-                    if not written:
-                        return "failed"
-                    self.finish_output()
-                    return "ended"
-                elif code < 0 and code != Mpg123.OK:
+                    if chunk is not None:
+                        fed += 1
+                        decoder.feed(chunk)
+                        continue
+                    if not alive():
+                        break
+                    if download.error is not None:
+                        logging.warning("歌曲下载失败：%s", download.error)
+                elif code >= Mpg123.OK:
+                    continue
+                elif code != Mpg123.DONE:
                     logging.warning("解码失败（%d）", code)
-                    if not written:
-                        return "failed"
-                    self.finish_output()
-                    return "ended"
+                if not written:
+                    return "failed"
+                self.finish_output()
+                return "ended"
             return "interrupted"
         finally:
             download.cancelled = True
@@ -636,20 +619,7 @@ class Player:
     def close_output(self):
         with self.lock:
             output, self.output = self.output, None
-        if output is None:
-            return
-        if output.poll() is None:
-            output.terminate()
-        try:
-            output.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            output.kill()
-            output.wait()
-        if output.stdin:
-            try:
-                output.stdin.close()
-            except OSError:
-                pass
+        stop_process(output)
 
     def finish_output(self):
         with self.lock:
@@ -824,32 +794,45 @@ class QQMusic(Source):
             future.cancel()
             raise
 
-    @staticmethod
-    def track(song):
-        return {
-            "src": QQMusic.name,
-            "id": song.id,
-            "mid": song.mid,
-            "media": song.file.media_mid,
-            "title": re.sub(r"</?em>", "", song.name or song.title),
-            "artist": "/".join(singer.name for singer in song.singer if singer.name),
-            "dur": song.interval,
-        }
+    def songs(self, factory, *path):
+        # QQ omits optional display fields required by the SDK. Read only playback metadata.
+        async def fetch(client):
+            request = factory(client)
+            request.response_model = None
+            return await request
+
+        songs = self.call(fetch)
+        for key in path:
+            songs = songs.get(key)
+            if not songs:
+                return []
+        tracks = []
+        for song in songs:
+            try:
+                title = song.get("title") or song.get("name")
+                if title and song.get("mid"):
+                    tracks.append({
+                        "src": self.name, "id": song["id"], "mid": song["mid"],
+                        "media": (song.get("file") or {}).get("media_mid"),
+                        "title": re.sub(r"</?em>", "", title),
+                        "artist": "/".join(s["name"] for s in song.get("singer") or [] if s.get("name")),
+                        "dur": int(song.get("interval") or 0),
+                    })
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+        return tracks
 
     def search(self, keyword, limit=20):
-        result = self.call(lambda c: c.search.search_by_type(keyword=keyword, num=limit))
-        return [self.track(song) for song in result.song or [] if song.mid]
+        return self.songs(lambda c: c.search.search_by_type(keyword=keyword, num=limit, highlight=False), "body", "item_song")
 
     def recommend(self):
-        result = self.call(lambda c: c.recommend.get_guess_recommend())
-        return [self.track(song) for song in result.songs if song.mid]
+        return self.songs(lambda c: c.recommend.get_guess_recommend(), "tracks")
 
     def favorites(self):
-        euin = self.client.credential.encrypt_uin if self.client else ""
+        euin = self.client.credential.encrypt_uin if self.ready.wait(15) and self.client else ""
         if not euin:
             return []
-        result = self.call(lambda c: c.user.get_fav_song(euin, num=100))
-        return [self.track(song) for song in result.songs if song.mid]
+        return self.songs(lambda c: c.user.get_fav_song(euin, num=100), "songlist")
 
     def lyric(self, track):
         result = self.call(lambda c: c.lyric.get_lyric(track["mid"]))
@@ -1142,12 +1125,14 @@ class MusicService:
                 return url, headers
         return None, None
 
-    def first_found(self, method, *args):
+    def first_found(self, method, *args, select=None):
         """Returns the first non-empty result in source priority order; raises only if every source failed."""
         failures = 0
         for source in self.sources:
             try:
                 tracks = getattr(source, method)(*args)
+                if tracks and select:
+                    tracks = select(tracks)
             except Exception as error:
                 logging.warning("%s %s 失败：%s", source.label, method, error)
                 failures += 1
@@ -1159,7 +1144,34 @@ class MusicService:
         return []
 
     def search(self, query):
-        return unique_titles(self.first_found("search", query))
+        # ASR may repeat the title after the closing bracket.
+        quoted = re.fullmatch(r"(.*?)《([^》]+)》(?:\2)*", query)
+        artist, title = quoted.groups() if quoted else ("", query)
+        artist = re.sub(r"(?:演唱的|唱的|的)$", "", artist.strip())
+        keyword = f"{artist} {title}".strip()
+        singer, wanted = plain(artist), plain(title)
+        named = re.fullmatch(r"(.{2,12}?)的(.+)", wanted) if not quoted else None
+
+        def select(tracks):
+            exact, by_artist = [], []
+            for track in tracks:
+                name = plain(track["title"])
+                singers = [plain(s) for s in track["artist"].split("/")]
+                if wanted == name and (not singer or singer in singers):
+                    exact.append(track)
+                elif not quoted and any(wanted in (s + "的" + name, s + name, name + s) for s in singers):
+                    exact.append(track)
+                elif wanted in singers:
+                    by_artist.append(track)
+            if quoted or exact:
+                # Prefer the studio title over a live/remix variant even if returned later.
+                requested = named[2] if named else title
+                return sorted(exact, key=lambda t: t["title"] not in (title, requested))
+            if named and any(plain(t["artist"]) in named.groups() for t in tracks):
+                return []
+            return by_artist or tracks
+
+        return unique_titles(self.first_found("search", keyword, select=select))
 
     def recommendations(self):
         try:
@@ -1185,12 +1197,8 @@ class MusicService:
             if cancelled() or time.monotonic() > deadline:
                 raise CommandCancelled()
 
-        self.player.fade_in(30, 0.15)
         try:
-            for query in ("我喜欢", ""):
-                if self.play_query(query, check, shuffle=True)[1]:
-                    break
-            else:
+            if not self.play_query("", check, alarm=True)[1]:
                 return False
             while self.player.state != "playing":
                 check()
@@ -1203,11 +1211,8 @@ class MusicService:
             logging.warning("闹钟音乐播放失败：%s", error)
             self.player.stop()
             return False
-        finally:
-            if self.player.state != "playing":
-                self.player.fade = None
 
-    def play_query(self, query, check_cancel=None, *, serial=None, shuffle=False):
+    def play_query(self, query, check_cancel=None, *, serial=None, alarm=False):
         with self.request_lock:
             if serial is None:
                 self.request_serial += 1
@@ -1236,45 +1241,51 @@ class MusicService:
                 future.cancel()
 
         query = (query or "").strip()
-        if query == "我喜欢":
+        # Only a generic request may fall back from favorites to recommendations.
+        for choice in ([query] if query else ["我喜欢", "推荐"]):
             try:
-                tracks = fetch(self.first_found, "favorites")
-            except RuntimeError:
-                tracks = []
-            if not tracks:
-                return ("需要先在设置里登录QQ音乐，才能播放你的收藏" if not self.qq.logged_in()
-                        else "没有获取到你收藏的歌曲"), False
-        elif not query:
-            tracks = fetch(self.recommendations)
-        else:
-            try:
-                tracks = fetch(self.search, query)
-                base = re.sub(r"的(?:歌曲?|音乐)$", "", query)
-                if base and base != query and not (tracks and plain(tracks[0]["title"]) == plain(query)):
-                    tracks = fetch(self.search, base)
+                if choice == "我喜欢":
+                    tracks = fetch(self.first_found, "favorites")
+                elif choice == "推荐":
+                    tracks = fetch(self.recommendations)
+                else:
+                    tracks = fetch(self.search, choice)
+                    base = re.sub(r"的(?:歌曲?|音乐)$", "", choice)
+                    if base and base != choice and not (tracks and plain(tracks[0]["title"]) == plain(choice)):
+                        tracks = fetch(self.search, base)
             except CommandCancelled:
                 raise
             except Exception as error:
                 logging.warning("歌曲搜索失败：%s", error)
+                if not query:
+                    continue
                 return "音乐服务暂时连接不上，请稍后再试", False
-        if not tracks:
-            return "没有找到相关的歌曲", False
-        candidates = list(range(len(tracks)))
-        if query in ("", "我喜欢") and (shuffle or self.player.mode == "shuffle"):
-            random.shuffle(candidates)
-        unplayable = set()
-        for index in candidates[:5]:
-            if fetch(self.resolve, tracks[index])[0]:
-                break
-            unplayable.add(index)
+            if not tracks:
+                if query == "我喜欢":
+                    return ("需要先在设置里登录QQ音乐，才能播放你的收藏" if not self.qq.logged_in()
+                            else "没有获取到你收藏的歌曲"), False
+                continue
+            candidates = list(range(len(tracks)))
+            if choice in ("我喜欢", "推荐") and (alarm or self.player.mode == "shuffle"):
+                random.shuffle(candidates)
+            unplayable = set()
+            for index in candidates[:5]:
+                if fetch(self.resolve, tracks[index])[0]:
+                    break
+                unplayable.add(index)
+            else:
+                if not query and choice == "我喜欢":
+                    continue
+                if not self.qq.logged_in():
+                    return "这首歌需要会员权限，请先在设置里登录QQ音乐", False
+                return "这首歌暂时没有播放权限", False
+            break
         else:
-            if not self.qq.logged_in():
-                return "这首歌需要会员权限，请先在设置里登录QQ音乐", False
-            return "这首歌暂时没有播放权限", False
+            return "没有找到相关的歌曲", False
         track = tracks[index]
         with self.request_lock:
             check()
-            self.player.play([t for i, t in enumerate(tracks) if i not in unplayable], track)
+            self.player.play([t for i, t in enumerate(tracks) if i not in unplayable], track, alarm=alarm)
             self.held = False
         artist = track["artist"].split("/")[0]
         return (f"好的，播放{artist}的{track['title']}" if artist else f"好的，播放{track['title']}"), True

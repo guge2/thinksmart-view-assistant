@@ -79,6 +79,20 @@ class FileTests(unittest.TestCase):
         self.assertFalse(models.update(values))
         self.assertEqual(C.read_model_overrides(defaults, path + ".missing"), defaults)
 
+    def test_astra_defaults_require_openai_credentials(self):
+        settings = C.Settings.from_env({})
+        chat = {"provider": "openrouter", "model": "google/gemini-3.8-flash"}
+        expert = {"provider": "openai", "model": "gpt-6.1-sol", "api_key": "test"}
+        for fallback in ({}, chat):
+            m = C.Models.initial(settings, fallback, expert)
+            self.assertEqual((m.chat_provider, m.chat_model, m.expert_model), ("openai", "gpt-6.3-astra", "gpt-6.3-astra"))
+        m = C.Models.initial(settings, chat, {})
+        self.assertEqual((m.chat_provider, m.chat_model, m.expert_model), ("openrouter", chat["model"], None))
+        m = C.Models.initial(settings, {}, {})
+        self.assertEqual((m.chat_provider, m.chat_model), ("bailian", "qwen3.8-flash"))
+        legacy = C.Settings.from_env({"THINKSMART_CHAT_MODEL": "qwen3.7-plus"})
+        self.assertEqual(C.Models.initial(legacy, {}, expert).chat_provider, "bailian")
+
     def test_preferences(self):
         settings = C.Settings(speech_rate=1.2, thinking=False)
         missing = C.Preferences.load(settings, os.path.join(self.dir.name, "none.json"))

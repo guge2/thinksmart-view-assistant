@@ -6,6 +6,8 @@ import ssl
 import time
 import urllib.parse
 
+from config import ASTRA_MODEL
+
 HISTORY_TURNS = 6
 # Model requests per turn; the last one may not call tools, so a failing tool cannot loop.
 MAX_STEPS = 4
@@ -326,6 +328,8 @@ class Brain:
             tools.append({"type": "web_search"})
 
         effort = (selected.get("reasoningEffort") or "high") if expert else "medium"
+        if selected["model"] == ASTRA_MODEL:
+            effort = "high"
         payload = {
             "model": selected["model"],
             "input": self._build_responses_input(selected, context),

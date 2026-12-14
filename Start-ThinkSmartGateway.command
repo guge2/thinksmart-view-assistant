@@ -4,7 +4,7 @@ cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 umask 077
 key="$PWD/.local/ssh/thinksmart-admin"
 hosts="$PWD/.local/ssh/known_hosts"
-device=${THINKSMART_DEVICE:-thinksmart@192.168.0.109}
+device=${THINKSMART_DEVICE:-thinksmart@192.168.0.105}
 host_key_alias=${THINKSMART_HOST_KEY_ALIAS:-192.168.0.107}
 port=${THINKSMART_GATEWAY_PORT:-18781}
 case "$port" in
