@@ -512,7 +512,10 @@ class Brain:
             "temperature": self.config.get("temperature", 0.6),
         }
         if provider == "openrouter":
-            payload["reasoning"] = {"effort": "low" if thinking else "minimal"}
+            effort = "low" if thinking else "minimal"
+            if selected["model"] == "google/gemini-4-neon":
+                effort = "high"
+            payload["reasoning"] = {"effort": effort}
             if self.config.get("providerOrder"):
                 payload["provider"] = {"order": self.config["providerOrder"]}
             if self.config.get("search") and search:
